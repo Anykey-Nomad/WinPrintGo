@@ -25,6 +25,9 @@ type ConfigFunc func() Config
 // Config holds the subset of application settings needed by WinPrintGo.
 type Config struct {
 	CurrentPrinter string
+	Borderless     bool
+	PhysicalOffsetX int
+	PhysicalOffsetY int
 }
 
 // PrinterService is a no-op on non-Windows platforms.

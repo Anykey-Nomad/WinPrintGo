@@ -42,6 +42,17 @@ type Config struct {
 	// CurrentPrinter overrides automatic default-printer detection.
 	// Empty string means "use system default".
 	CurrentPrinter string
+
+	// Borderless enables borderless (edge-to-edge) printing by selecting
+	// a paper size with "Borderless" in its name via DEVMODE manipulation.
+	// If no borderless paper size is found for the printer, falls back to
+	// normal printing with no error.
+	Borderless bool
+
+	// PhysicalOffsetX/Y override the printer-reported physical offsets (pixels).
+	// When non-zero, these values replace the GDI GetDeviceCaps values.
+	PhysicalOffsetX int
+	PhysicalOffsetY int
 }
 
 // ---------------------------------------------------------------------------
@@ -127,11 +138,19 @@ func (s *PrinterService) QueuePrint(taskID string) chan<- image.Image {
 		printer, _ = s.getDefaultPrinter()
 	}
 
-	s.debug("QueuePrint: Task %s -> '%s'", taskID, printer)
+	// Read current borderless setting.
+	var borderless bool
+	if s.config != nil {
+		cfg := s.config()
+		borderless = cfg.Borderless
+	}
+
+	s.debug("QueuePrint: Task %s -> '%s' borderless=%v", taskID, printer, borderless)
 
 	t := &printTask{
 		ID:          taskID,
 		PrinterName: printer,
+		Borderless:  borderless,
 		InImg:       make(chan image.Image, 1),
 	}
 
@@ -186,6 +205,13 @@ func (s *PrinterService) ListPrinters() ([]string, error) {
 }
 
 // RefreshCache forces an update of the cached default printer name.
+// InvalidateDC forces the printer worker to recreate the device context
+// on the next print job. Call this after changing printer settings that
+// affect the DC (e.g. PhysicalOffsetX/Y).
+func (s *PrinterService) InvalidateDC() {
+	s.printQueue <- nil // nil task signals DC invalidation
+}
+
 func (s *PrinterService) RefreshCache() {
 	printer, err := s.getDefaultPrinterActual()
 
@@ -258,6 +284,7 @@ func (s *PrinterService) getDefaultPrinterActual() (string, error) {
 type printTask struct {
 	ID          string
 	PrinterName string
+	Borderless  bool
 	InImg       chan image.Image
 }
 
@@ -265,6 +292,7 @@ func (s *PrinterService) printerWorker(ctx context.Context) {
 	s.log("WinPrint: Worker started")
 
 	var cachedPrinter string
+	var cachedBorderless bool
 	var cachedHDC uintptr
 
 	closeCachedDC := func() {
@@ -272,6 +300,7 @@ func (s *PrinterService) printerWorker(ctx context.Context) {
 			deleteDC(cachedHDC)
 			cachedHDC = 0
 			cachedPrinter = ""
+			cachedBorderless = false
 		}
 	}
 	defer closeCachedDC()
@@ -281,28 +310,42 @@ func (s *PrinterService) printerWorker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case t, ok := <-s.printQueue:
-			if !ok {
-				return
-			}
+				if !ok {
+					return
+				}
 
-			printerName := t.PrinterName
-			if printerName == "" {
-				printerName = "(default)"
-			}
+				// nil task = DC invalidation signal.
+				if t == nil {
+					closeCachedDC()
+					s.debug("Printer: DC invalidated")
+					continue
+				}
 
-			// Get or create DC for current printer.
-			if cachedPrinter != printerName || cachedHDC == 0 {
-				closeCachedDC()
-				hdc, err := openPrinterDCByName(printerName)
+				printerName := t.PrinterName
+				if printerName == "" {
+					printerName = "(default)"
+				}
+
+				// Get or create DC for current printer + borderless mode.
+				if cachedPrinter != printerName || cachedBorderless != t.Borderless || cachedHDC == 0 {
+					closeCachedDC()
+				var hdc uintptr
+				var err error
+				if t.Borderless {
+					hdc, err = openPrinterDCBorderless(printerName)
+				} else {
+					hdc, err = openPrinterDCByName(printerName)
+				}
 				if err != nil {
-					s.error("Printer: OpenDC failed for '%s': %v", printerName, err)
+					s.error("Printer: OpenDC failed for '%s' (borderless=%v): %v", printerName, t.Borderless, err)
 					s.telem("WinPrint", "error",
-						fmt.Sprintf("OpenDC → %s", printerName), err.Error())
+						fmt.Sprintf("OpenDC → %s borderless=%v", printerName, t.Borderless), err.Error())
 					continue
 				}
 				cachedHDC = hdc
 				cachedPrinter = printerName
-				s.log("Printer: DC created for '%s'", printerName)
+				cachedBorderless = t.Borderless
+				s.log("Printer: DC created for '%s' (borderless=%v)", printerName, t.Borderless)
 			}
 
 			// Process task with timeout.
@@ -380,20 +423,184 @@ func (s *PrinterService) processTask(ctx context.Context, t *printTask, printerN
 // ---------------------------------------------------------------------------
 
 func openPrinterDCByName(printerName string) (uintptr, error) {
+	return openPrinterDCEx(printerName, false)
+}
+
+func openPrinterDCBorderless(printerName string) (uintptr, error) {
+	return openPrinterDCEx(printerName, true)
+}
+
+// openPrinterDCEx creates a printer DC. When borderless is true, it attempts
+// to find a paper size with "Borderless" in its name via DeviceCapabilities
+// and uses DocumentProperties to set it in the DEVMODE before creating the DC.
+func openPrinterDCEx(printerName string, borderless bool) (uintptr, error) {
 	if printerName == "" {
 		return 0, fmt.Errorf("printer name empty")
 	}
+	if !borderless {
+		// Simple CreateDCW - uses printer default paper (A4 in Windows settings).
+		driverPtr, _ := windows.UTF16PtrFromString("WINSPOOL")
+		devicePtr, _ := windows.UTF16PtrFromString(printerName)
+		hdcPtr, _, lastErr := procCreateDCW.Call(
+			uintptr(unsafe.Pointer(driverPtr)),
+			uintptr(unsafe.Pointer(devicePtr)),
+			0, 0,
+		)
+		if hdcPtr == 0 {
+			return 0, fmt.Errorf("CreateDCW failed: %v", lastErr)
+		}
+		return hdcPtr, nil
+	}
+
+	// Borderless path: find a "Borderless" paper size via DEVMODE.
+	hdc, err := createDCBorderless(printerName)
+	if err != nil {
+		// Fallback: simple CreateDCW if borderless fails.
+		fmt.Printf("[WinPrint] Borderless not available for '%s': %v\n", printerName, err)
+		driverPtr, _ := windows.UTF16PtrFromString("WINSPOOL")
+		devicePtr, _ := windows.UTF16PtrFromString(printerName)
+		hdc2, _, lastErr := procCreateDCW.Call(
+			uintptr(unsafe.Pointer(driverPtr)),
+			uintptr(unsafe.Pointer(devicePtr)),
+			0, 0,
+		)
+		if hdc2 == 0 {
+			return 0, fmt.Errorf("CreateDCW fallback failed: %v", lastErr)
+		}
+		return hdc2, nil
+	}
+	return hdc, nil
+}
+func createDCBorderless(printerName string) (uintptr, error) {
+	namePtr, _ := windows.UTF16PtrFromString(printerName)
+
+	// 1. Open printer handle.
+	var hPrinter uintptr
+	r0, _, err := procOpenPrinterW.Call(
+		uintptr(unsafe.Pointer(namePtr)),
+		uintptr(unsafe.Pointer(&hPrinter)),
+		0,
+	)
+	if r0 == 0 {
+		return 0, fmt.Errorf("OpenPrinterW failed: %v", err)
+	}
+	defer procClosePrinter.Call(hPrinter)
+
+	// 2. Get current DEVMODE.
+	r0, _, _ = procDocumentPropertiesW.Call(0, hPrinter, 0, 0, 0, 0)
+	if r0 <= 0 {
+		return 0, fmt.Errorf("DocumentPropertiesW size query failed")
+	}
+	buf := make([]byte, uint32(r0))
+	r0, _, err = procDocumentPropertiesW.Call(
+		0, hPrinter,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&buf[0])),
+		0,
+		dmOutBuffer,
+	)
+	if r0 <= 0 {
+		return 0, fmt.Errorf("DocumentPropertiesW GET failed: %v", err)
+	}
+
+	// 3. Enumerate paper sizes to find "Borderless" variant.
+	// DeviceCapabilities with DC_PAPERNAMES returns paper name strings (64 chars each).
+	nameCount, _, _ := procDeviceCapabilitiesW.Call(
+		uintptr(unsafe.Pointer(namePtr)),
+		0, uintptr(dcPapernames), 0, 0,
+	)
+	if nameCount <= 0 {
+		return 0, fmt.Errorf("no paper sizes found for '%s'", printerName)
+	}
+
+	// Paper names: each is 64 uint16 chars = 128 bytes.
+	paperNamesBuf := make([]byte, int(nameCount)*128)
+	// Paper sizes (DMUNI_10TH_MM): each is POINT struct (8 bytes).
+	paperSizesBuf := make([]byte, int(nameCount)*8)
+
+	procDeviceCapabilitiesW.Call(
+		uintptr(unsafe.Pointer(namePtr)),
+		0, uintptr(dcPapernames),
+		uintptr(unsafe.Pointer(&paperNamesBuf[0])),
+		uintptr(unsafe.Pointer(&paperSizesBuf[0])),
+	)
+
+	// Scan for "Borderless" paper name.
+	found := false
+	for i := 0; i < int(nameCount); i++ {
+		nameBytes := paperNamesBuf[i*128 : (i+1)*128]
+		// Convert UTF16 to string for inspection.
+		name16 := (*[64]uint16)(unsafe.Pointer(&nameBytes[0]))
+		name := windows.UTF16ToString(name16[:])
+		if len(name) > 0 {
+			// Check if the name contains "Borderless" or "Без полей" (case-insensitive).
+			if containsIgnoreCase(name, "borderless") || containsIgnoreCase(name, "без полей") {
+				// Set this paper size index (1-based) in DEVMODE.
+				dm := (*devmodeWHeader)(unsafe.Pointer(&buf[0]))
+				dm.DmPaperSize = int16(i + 1)
+				dm.DmFields |= 0x00000001 // DM_PAPERSIZE
+				found = true
+				fmt.Printf("[WinPrint] Borderless paper found: '%s' (index %d)\n", name, i+1)
+				break
+			}
+		}
+	}
+	if !found {
+		return 0, fmt.Errorf("no borderless paper size found for '%s'", printerName)
+	}
+
+	// 5. Validate and apply DEVMODE changes.
+	r0, _, err = procDocumentPropertiesW.Call(
+		0, hPrinter,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(dmInBuffer|dmModify),
+		0,
+	)
+	if r0 <= 0 {
+		return 0, fmt.Errorf("DocumentPropertiesW VALIDATE failed: %v", err)
+	}
+
+	// 6. Create DC with modified DEVMODE.
 	driverPtr, _ := windows.UTF16PtrFromString("WINSPOOL")
-	devicePtr, _ := windows.UTF16PtrFromString(printerName)
 	hdcPtr, _, lastErr := procCreateDCW.Call(
 		uintptr(unsafe.Pointer(driverPtr)),
-		uintptr(unsafe.Pointer(devicePtr)),
-		0, 0,
+		uintptr(unsafe.Pointer(namePtr)),
+		0,
+		uintptr(unsafe.Pointer(&buf[0])),
 	)
 	if hdcPtr == 0 {
-		return 0, fmt.Errorf("CreateDCW failed: %v", lastErr)
+		return 0, fmt.Errorf("CreateDCW with borderless DEVMODE failed: %v", lastErr)
 	}
+
 	return hdcPtr, nil
+}
+
+func containsIgnoreCase(s, substr string) bool {
+	if len(substr) > len(s) {
+		return false
+	}
+	for i := 0; i <= len(s)-len(substr); i++ {
+		match := true
+		for j := 0; j < len(substr); j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 32
+			}
+			d := substr[j]
+			if d >= 'A' && d <= 'Z' {
+				d += 32
+			}
+			if c != d {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func deleteDC(hdc uintptr) { procDeleteDC.Call(hdc) }
@@ -438,35 +645,63 @@ func (s *PrinterService) drawImageOnDC(hdc uintptr, img image.Image) error {
 	}
 
 	// 2. Convert NRGBA → Bottom-Up BGR with premultiplied alpha.
-	// On amd64 + GOEXPERIMENT=simd uses AVX2 (8 px/iter), otherwise scalar.
 	NRGBAToBGR(nrgba, pix, rowSize, width, height)
 
-	// 3. Get printable area dimensions.
-	ret, _, _ := procGetDeviceCaps.Call(hdc, uintptr(horzres))
-	horzRes := int(ret)
-	ret, _, _ = procGetDeviceCaps.Call(hdc, uintptr(vertres))
-	vertRes := int(ret)
+	// 3. Get PHYSICAL page dimensions and offsets (Для печати от края до края).
+	ret, _, _ := procGetDeviceCaps.Call(hdc, uintptr(physicalwidth))
+	physW := int(ret)
+	ret, _, _ = procGetDeviceCaps.Call(hdc, uintptr(physicalheight))
+	physH := int(ret)
 
-	s.debug("WinPrint: Printable Area = %dx%d", horzRes, vertRes)
+	ret, _, _ = procGetDeviceCaps.Call(hdc, uintptr(physicaloffsetx))
+	offX := int(ret)
+	ret, _, _ = procGetDeviceCaps.Call(hdc, uintptr(physicaloffsety))
+	offY := int(ret)
 
-	// 4. Scale (Fit to Page).
-	scaleX := float64(horzRes) / float64(width)
-	scaleY := float64(vertRes) / float64(height)
+	// Apply config overrides if set.
+	if s.config != nil {
+		cfg := s.config()
+		if cfg.PhysicalOffsetX != 0 {
+			offX = cfg.PhysicalOffsetX
+		}
+		if cfg.PhysicalOffsetY != 0 {
+			offY = cfg.PhysicalOffsetY
+		}
+	}
+
+	// Защита от кривых или виртуальных драйверов (например, PDF принтеров).
+	// Если драйвер не отдает физические размеры, откатываемся к печатной области.
+	if physW == 0 || physH == 0 {
+		ret, _, _ = procGetDeviceCaps.Call(hdc, uintptr(horzres))
+		physW = int(ret)
+		ret, _, _ = procGetDeviceCaps.Call(hdc, uintptr(vertres))
+		physH = int(ret)
+		offX, offY = 0, 0
+	}
+
+	s.debug("WinPrint: Physical Size = %dx%d, Offset = %dx%d", physW, physH, offX, offY)
+
+	// 4. Scale (Fill / Кадрирование).
+	// Гарантирует покрытие всего физического листа А4 без белых полей.
+	scaleX := float64(physW) / float64(width)
+	scaleY := float64(physH) / float64(height)
+
 	scale := scaleX
-	if scaleY < scaleX {
+	if scaleY > scaleX {
 		scale = scaleY
 	}
 
 	destW := int(float64(width) * scale)
 	destH := int(float64(height) * scale)
 
-	// Center.
-	destX := (horzRes - destW) / 2
-	destY := (vertRes - destH) / 2
+	// 5. Center & Offset
+	// Центрируем относительно ФИЗИЧЕСКОГО листа, а затем ВЫЧИТАЕМ физический отступ.
+	destX := (physW-destW)/2 - offX
+	destY := (physH-destH)/2 - offY
 
 	s.debug("WinPrint: Dest=(%d,%d) Size=%dx%d", destX, destY, destW, destH)
 
-	// 5. BITMAPINFO (Positive Height = Bottom-Up).
+	// 6. BITMAPINFO (Positive Height = Bottom-Up).
 	var bmi bitmapInfo
 	bmi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bmi.BmiHeader))
 	bmi.BmiHeader.BiWidth = int32(width)
